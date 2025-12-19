@@ -51,6 +51,10 @@
 #include <sys/socket.h>              // for setsockopt, AF_INET, connect
 #endif
 
+#ifdef __ANDROID__
+#include "n2n_android.h"             // for n2n_android_notify_socket_created
+#endif
+
 
 /* ************************************** */
 
@@ -300,6 +304,11 @@ int supernode_connect (n2n_edge_t *eee) {
                                      (eee->conf.connect_tcp) ? 0 : eee->conf.local_port);
             return -1;
         }
+
+#ifdef __ANDROID__
+        /* Notify Android immediately so the socket can be protected from VPN routing */
+        n2n_android_notify_socket_created(eee->sock);
+#endif
 
         fill_sockaddr((struct sockaddr*)&sn_sock, sizeof(sn_sock), &eee->curr_sn->sock);
 
@@ -782,8 +791,10 @@ static void check_peer_registration_needed (n2n_edge_t *eee,
         /* Already in known_peers. */
         time_t now = time(NULL);
 
-        if(!from_supernode)
-            scan->last_p2p = now;
+        // Update last_p2p for ANY traffic from this peer, not just direct P2P.
+        // This prevents peers from being removed when only using supernode relay.
+        // The peer will be re-discovered if needed when their address changes.
+        scan->last_p2p = now;
 
         if(via_multicast)
             scan->local = 1;
@@ -1653,6 +1664,15 @@ void update_supernode_reg (n2n_edge_t * eee, time_t now) {
     }
 #endif
 
+#ifdef __ANDROID__
+    /* On Android, send periodic gratuitous ARPs to keep our MAC-IP mapping
+     * fresh in peers' caches. This is needed because Android TUN can't
+     * handle ARP directly, so peers' ARP entries may expire. */
+    if(eee->last_sup) {  /* Only if we've successfully registered before */
+        send_grat_arps(eee);
+    }
+#endif
+
     register_with_local_peers(eee);
 
     // if supernode repeatedly not responding (already waiting), safeguard the
@@ -1700,6 +1720,17 @@ static int handle_PACKET (n2n_edge_t * eee,
     traceEvent(TRACE_DEBUG, "handle_PACKET size %u transform %u",
                (unsigned int)psize, (unsigned int)pkt->transform);
     /* hexdump(payload, psize); */
+
+#ifdef __ANDROID__
+    {
+        macstr_t src_mac_buf, dst_mac_buf;
+        traceEvent(TRACE_DEBUG, "RX PACKET: %u bytes, from_sn=%d, src=%s, dst=%s",
+                   (unsigned)psize,
+                   from_supernode ? 1 : 0,
+                   macaddr_str(src_mac_buf, pkt->srcMac),
+                   macaddr_str(dst_mac_buf, pkt->dstMac));
+    }
+#endif
 
     if(from_supernode) {
         if(is_multi_broadcast(pkt->dstMac))
@@ -1828,6 +1859,51 @@ static int handle_PACKET (n2n_edge_t * eee,
                 eth_size = tmp_eth_size;
             }
 
+#ifdef __ANDROID__
+            /* Handle ARP requests on Android - TUN device doesn't support ARP
+             * When a peer sends an ARP request for our IP, respond with our MAC */
+            if(eth_size >= 42 && ntohs(eh->type) == 0x0806) {
+                uint8_t *arp = eth_payload + ETH_FRAMESIZE;
+                uint16_t arp_op = (arp[6] << 8) | arp[7];
+
+                if(arp_op == 1) {  /* ARP request */
+                    /* Target IP is at offset 24-27 in ARP payload (offset 38-41 from frame start) */
+                    uint32_t target_ip = (arp[24] << 24) | (arp[25] << 16) | (arp[26] << 8) | arp[27];
+                    uint32_t our_ip = ntohl(eee->device.ip_addr);
+
+                    if(target_ip == our_ip) {
+                        /* This ARP request is for our IP - send a reply */
+                        uint8_t arp_reply[42];
+
+                        /* Build Ethernet header */
+                        memcpy(arp_reply, arp + 8, 6);  /* Dest MAC = sender's MAC from ARP */
+                        memcpy(arp_reply + 6, eee->device.mac_addr, 6);  /* Src MAC = our MAC */
+                        arp_reply[12] = 0x08;
+                        arp_reply[13] = 0x06;  /* EtherType: ARP */
+
+                        /* Build ARP reply */
+                        arp_reply[14] = 0x00; arp_reply[15] = 0x01;  /* Hardware type: Ethernet */
+                        arp_reply[16] = 0x08; arp_reply[17] = 0x00;  /* Protocol type: IPv4 */
+                        arp_reply[18] = 0x06;  /* Hardware size */
+                        arp_reply[19] = 0x04;  /* Protocol size */
+                        arp_reply[20] = 0x00; arp_reply[21] = 0x02;  /* Operation: reply */
+                        memcpy(arp_reply + 22, eee->device.mac_addr, 6);  /* Sender MAC: our MAC */
+                        memcpy(arp_reply + 28, &eee->device.ip_addr, 4);  /* Sender IP: our IP (network order) */
+                        memcpy(arp_reply + 32, arp + 8, 6);  /* Target MAC: original sender's MAC */
+                        memcpy(arp_reply + 38, arp + 14, 4);  /* Target IP: original sender's IP */
+
+                        traceEvent(TRACE_DEBUG, "Responding to ARP request for our IP from %02X:%02X:%02X:%02X:%02X:%02X",
+                                   arp[8], arp[9], arp[10], arp[11], arp[12], arp[13]);
+
+                        /* Send ARP reply back through n2n */
+                        edge_send_packet2net(eee, arp_reply, sizeof(arp_reply));
+                    }
+                }
+                /* Don't write ARP to TUN - it's Layer 3 only */
+                return 0;
+            }
+#endif
+
             /* Write ethernet packet to tap device. */
             traceEvent(TRACE_DEBUG, "sending data of size %u to TAP", (unsigned int)eth_size);
             data_sent_len = tuntap_write(&(eee->device), eth_payload, eth_size);
@@ -1947,7 +2023,10 @@ static int find_peer_destination (n2n_edge_t * eee,
         if((now - scan->last_p2p) >= (scan->timeout / 2)) {
             /* Too much time passed since we saw the peer, need to register again
              * since the peer address may have changed. */
-            traceEvent(TRACE_DEBUG, "refreshing idle known peer");
+            traceEvent(TRACE_WARNING, "PEER REMOVED: %s idle for %ld sec (timeout/2=%d), last_p2p=%ld, last_seen=%ld",
+                       macaddr_str(mac_buf, mac_address),
+                       (long)(now - scan->last_p2p), scan->timeout / 2,
+                       (long)scan->last_p2p, (long)scan->last_seen);
             HASH_DEL(eee->known_peers, scan);
             mgmt_event_post(N2N_EVENT_PEER,N2N_EVENT_PEER_DEL_P2P,scan);
             free(scan);
@@ -2006,15 +2085,32 @@ static int send_packet (n2n_edge_t * eee,
     if(is_multi_broadcast(dstMac)) {
         ++(eee->stats.tx_sup_broadcast);
 
-        // if no supernode around, foward the broadcast to all known peers
+        // when waiting for supernode re-registration, also send broadcast to known peers
+        // for faster delivery (in addition to sending to supernode below)
         if(eee->sn_wait) {
-            HASH_ITER(hh, eee->known_peers, peer, tmp_peer)
+            int peer_count = 0;
+            HASH_ITER(hh, eee->known_peers, peer, tmp_peer) {
                 sendto_sock(eee, pktbuf, pktlen, &peer->sock);
-            return 0;
+                peer_count++;
+            }
+            traceEvent(TRACE_DEBUG, "BROADCAST with sn_wait=1: sent to %d known peers, now sending to supernode", peer_count);
+            // don't return - still send to supernode for relay
         }
-        // fall through otherwise
     }
 
+#ifdef __ANDROID__
+    {
+        n2n_sock_str_t sockbuf;
+        traceEvent(TRACE_DEBUG, "TX PACKET: %u bytes to %s, is_broadcast=%d, sn_wait=%d, sock=%d",
+                   (unsigned)pktlen,
+                   sock_to_cstr(sockbuf, &destination),
+                   is_multi_broadcast(dstMac) ? 1 : 0,
+                   eee->sn_wait,
+                   eee->sock);
+    }
+#endif
+
+    // always send to destination (supernode for broadcast, peer or supernode for unicast)
     sendto_sock(eee, pktbuf, pktlen, &destination);
 
     return 0;
@@ -2177,8 +2273,14 @@ void edge_read_from_tap (n2n_edge_t * eee) {
 
     len = tuntap_read( &(eee->device), eth_pkt, N2N_PKT_BUF_SIZE );
     if((len <= 0) || (len > N2N_PKT_BUF_SIZE)) {
+        // For non-blocking reads, EAGAIN/EWOULDBLOCK is expected - just return silently
+        if(errno == EAGAIN || errno == EWOULDBLOCK) {
+            return;
+        }
         traceEvent(TRACE_WARNING, "read()=%d [%d/%s]",
                    (signed int)len, errno, strerror(errno));
+#ifndef __ANDROID__
+        // On Android, we cannot reopen the TUN device - it's managed by VpnService
         traceEvent(TRACE_WARNING, "TAP I/O operation aborted, restart later.");
         sleep(3);
         tuntap_close(&(eee->device));
@@ -2186,6 +2288,8 @@ void edge_read_from_tap (n2n_edge_t * eee) {
                     eee->tuntap_priv_conf.netmask, eee->tuntap_priv_conf.device_mac, eee->tuntap_priv_conf.mtu,
                     eee->tuntap_priv_conf.metric
                     );
+#endif
+        return;
     } else {
         const uint8_t * mac = eth_pkt;
         traceEvent(TRACE_DEBUG, "Rx TAP packet (%4d) for %s",
@@ -2989,12 +3093,37 @@ int run_edge_loop (n2n_edge_t *eee) {
             }
 
 #ifndef _WIN32
+#ifdef __ANDROID__
+            // On Android, always try to read from TUN when any fd is ready.
+            // Android's TUN fd from VpnService doesn't work correctly with select() -
+            // select() often doesn't detect data availability even when data exists.
+            // The TUN fd is set to non-blocking mode, so we try to read and handle EAGAIN.
+            // This is a workaround for Android VPN framework quirks.
+            edge_read_from_tap(eee);
+#else
             if(FD_ISSET(eee->device.fd, &socket_mask)) {
                 // read an ethernet frame from the TAP socket; write on the IP socket
                 edge_read_from_tap(eee);
             }
 #endif
+#endif
         }
+#ifdef __ANDROID__
+        else if(rc == 0) {
+            // Select timeout - log periodically for debugging
+            static time_t last_timeout_log = 0;
+            static int timeout_count = 0;
+            timeout_count++;
+            if(now - last_timeout_log >= 10) {
+                traceEvent(TRACE_DEBUG, "select() timeout %d times in 10s, tun_fd=%d, sock=%d, sn_wait=%d",
+                           timeout_count, eee->device.fd, eee->sock, eee->sn_wait);
+                timeout_count = 0;
+                last_timeout_log = now;
+            }
+        } else if(rc < 0) {
+            traceEvent(TRACE_WARNING, "select() error: %s (errno=%d)", strerror(errno), errno);
+        }
+#endif
 
         // finished processing select data
         update_supernode_reg(eee, now);
