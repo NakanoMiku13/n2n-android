@@ -61,6 +61,14 @@ typedef enum {
     N2N_ENCRYPTION_SPECK     = 4   /**< Speck (lightweight) */
 } n2n_android_encryption_t;
 
+/**
+ * @brief IP address assignment mode
+ */
+typedef enum {
+    N2N_IP_MODE_STATIC       = 0,  /**< Static IP address (user-defined) */
+    N2N_IP_MODE_AUTO         = 1   /**< Automatic IP from supernode */
+} n2n_android_ip_mode_t;
+
 /* ============================================================================
  * Configuration Structure
  * ============================================================================ */
@@ -89,6 +97,7 @@ typedef struct {
     int mtu;                                      /**< MTU size (default: 1400) */
     int local_port;                              /**< Local UDP port (0 = auto) */
     n2n_android_encryption_t encryption;         /**< Encryption algorithm */
+    n2n_android_ip_mode_t ip_mode;               /**< IP assignment mode (static or auto) */
 
     /* Behavior flags */
     bool allow_p2p;                              /**< Allow peer-to-peer connections */
@@ -160,6 +169,18 @@ typedef void (*n2n_log_callback_t)(int level, const char *message, void *user_da
  */
 typedef void (*n2n_socket_callback_t)(int socket_fd, void *user_data);
 
+/**
+ * @brief IP address assigned callback
+ *
+ * Called when an IP address has been assigned by the supernode (auto IP mode).
+ * Use this to configure the VPN interface with the assigned IP before calling n2n_android_start().
+ *
+ * @param ip_address The assigned IP address (e.g., "10.128.0.5")
+ * @param netmask The assigned network mask (e.g., "255.255.255.0")
+ * @param user_data User-provided context
+ */
+typedef void (*n2n_ip_assigned_callback_t)(const char *ip_address, const char *netmask, void *user_data);
+
 /* ============================================================================
  * Main API Functions
  * ============================================================================ */
@@ -214,6 +235,28 @@ int n2n_android_start(const n2n_android_config_t *config, int tun_fd);
  * @return 0 on success, negative on error
  */
 int n2n_android_stop(void);
+
+/**
+ * @brief Request IP address from supernode (auto IP mode)
+ *
+ * Connects to the supernode to request an automatic IP address assignment.
+ * This function is used when ip_mode is set to N2N_IP_MODE_AUTO.
+ *
+ * Flow for auto IP:
+ * 1. Set up socket callback (to protect the socket from VPN)
+ * 2. Set up IP assigned callback (to receive the assigned IP)
+ * 3. Call n2n_android_request_ip() with config (ip_address can be empty)
+ * 4. Wait for IP assigned callback with the assigned IP and netmask
+ * 5. Create VPN interface with the assigned IP
+ * 6. Call n2n_android_start() with the config (now with IP) and TUN fd
+ *
+ * Thread-safe: Yes (but only one request at a time)
+ *
+ * @param config Configuration (ip_address can be empty for auto mode)
+ * @return 0 on success and IP will be delivered via callback,
+ *         negative on error
+ */
+int n2n_android_request_ip(const n2n_android_config_t *config);
 
 /**
  * @brief Get current status
@@ -297,6 +340,17 @@ void n2n_android_set_log_callback(n2n_log_callback_t callback, void *user_data);
 void n2n_android_set_socket_callback(n2n_socket_callback_t callback, void *user_data);
 
 /**
+ * @brief Set IP address assigned callback
+ *
+ * Register this callback before calling n2n_android_request_ip() to receive
+ * the IP address assigned by the supernode.
+ *
+ * @param callback Callback function (NULL to disable)
+ * @param user_data User context passed to callback
+ */
+void n2n_android_set_ip_assigned_callback(n2n_ip_assigned_callback_t callback, void *user_data);
+
+/**
  * @brief Set log level
  *
  * @param level Log level (0=error only, 4=debug)
@@ -338,6 +392,23 @@ int n2n_android_validate_config(const n2n_android_config_t *config,
  * @return Socket file descriptor, or -1 if not running
  */
 int n2n_android_get_socket(void);
+
+/**
+ * @brief Get the last assigned IP address (auto IP mode)
+ *
+ * Returns the IP address that was last assigned by the supernode.
+ * Use this after n2n_android_request_ip() returns successfully.
+ *
+ * Thread-safe: Yes
+ *
+ * @param ip_buf Buffer to store the IP address
+ * @param ip_buf_size Size of the IP buffer
+ * @param netmask_buf Buffer to store the netmask (can be NULL)
+ * @param netmask_buf_size Size of the netmask buffer
+ * @return 0 on success, -1 if no IP has been assigned
+ */
+int n2n_android_get_assigned_ip(char *ip_buf, size_t ip_buf_size,
+                                 char *netmask_buf, size_t netmask_buf_size);
 
 /**
  * @brief Notify that a new socket was created (internal use)

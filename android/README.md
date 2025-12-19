@@ -2,6 +2,31 @@
 
 This is the Android-specific implementation of n2n, designed for integration with Android VpnService via .NET MAUI or other JNI-based frameworks.
 
+## Quick Start
+
+```c
+// 1. Initialize
+n2n_android_init();
+
+// 2. Configure
+n2n_android_config_t config;
+n2n_android_config_defaults(&config);
+strcpy(config.community, "mynetwork");
+strcpy(config.secret_key, "mysecretkey");
+strcpy(config.supernode, "supernode.example.com:7777");
+strcpy(config.ip_address, "10.0.0.5");  // Or use auto IP mode
+
+// 3. Set socket callback (REQUIRED for Android)
+n2n_android_set_socket_callback(my_socket_callback, NULL);
+
+// 4. Start with TUN fd from VpnService
+n2n_android_start(&config, tun_fd);
+
+// 5. When done
+n2n_android_stop();
+n2n_android_cleanup();
+```
+
 ## Overview
 
 The Android version of n2n operates differently from the standard Linux/Windows implementations due to Android's VPN architecture constraints:
@@ -200,18 +225,32 @@ typedef struct n2n_android_config {
     char community[N2N_COMMUNITY_SIZE];  // Community name
     char secret_key[N2N_AUTH_PW_SIZE];   // Encryption key
     char supernode[N2N_EDGE_SN_HOST_SIZE]; // Supernode address (host:port)
-    char ip_address[N2N_NETMASK_STR_SIZE]; // Local IP address
+    char ip_address[N2N_NETMASK_STR_SIZE]; // Local IP address (empty for auto mode)
     char netmask[N2N_NETMASK_STR_SIZE];    // Network mask
     char mac_address[N2N_MACNAMSIZ];       // MAC address (optional)
-    char device_name[N2N_IFNAMSIZ];        // Device name (optional)
     int mtu;                               // MTU (default: 1400)
-    int encryption;                        // 0=none, 1=Twofish, 2=AES
+    n2n_android_encryption_t encryption;   // Encryption algorithm
+    n2n_android_ip_mode_t ip_mode;         // IP mode: N2N_IP_MODE_STATIC or N2N_IP_MODE_AUTO
     int allow_p2p;                         // Enable P2P connections
     int allow_routing;                     // Enable packet routing
-    int drop_multicast;                    // Drop multicast packets
     int register_interval;                 // Supernode re-registration interval
     int local_port;                        // Local UDP port (0=auto)
 } n2n_android_config_t;
+
+// IP assignment modes
+typedef enum {
+    N2N_IP_MODE_STATIC = 0,  // User-defined IP address
+    N2N_IP_MODE_AUTO   = 1   // Automatic IP from supernode
+} n2n_android_ip_mode_t;
+
+// Encryption algorithms
+typedef enum {
+    N2N_ENCRYPTION_NONE      = 0,  // No encryption (not recommended)
+    N2N_ENCRYPTION_TWOFISH   = 1,  // Twofish (default)
+    N2N_ENCRYPTION_AES       = 2,  // AES-CBC
+    N2N_ENCRYPTION_CHACHA20  = 3,  // ChaCha20
+    N2N_ENCRYPTION_SPECK     = 4   // Speck (lightweight)
+} n2n_android_encryption_t;
 ```
 
 ### Starting the Edge
@@ -261,6 +300,42 @@ void n2n_android_set_log_callback(n2n_android_log_callback cb, void *user_data);
 // Socket creation (IMPORTANT: must call VpnService.Protect() on this socket!)
 typedef void (*n2n_android_socket_callback)(int socket_fd, void *user_data);
 void n2n_android_set_socket_callback(n2n_android_socket_callback cb, void *user_data);
+
+// IP address assigned by supernode (for auto IP mode)
+typedef void (*n2n_ip_assigned_callback_t)(const char *ip_address, const char *netmask, void *user_data);
+void n2n_android_set_ip_assigned_callback(n2n_ip_assigned_callback_t cb, void *user_data);
+```
+
+### Auto IP Address Assignment
+
+The Android version supports automatic IP address assignment from the supernode, similar to native n2n.
+
+```c
+// Request IP from supernode (call before n2n_android_start)
+int n2n_android_request_ip(const n2n_android_config_t *config);
+
+// Get the assigned IP after request completes
+int n2n_android_get_assigned_ip(char *ip_buf, size_t ip_buf_size,
+                                 char *netmask_buf, size_t netmask_buf_size);
+```
+
+**Flow for Auto IP Mode:**
+
+```mermaid
+sequenceDiagram
+    participant App as Android App
+    participant Native as libn2n_android
+    participant SN as Supernode
+
+    App->>Native: Set socket callback
+    App->>Native: Set IP assigned callback
+    App->>Native: n2n_android_request_ip(config)
+    Native->>SN: REGISTER_SUPER (no IP)
+    SN-->>Native: REGISTER_SUPER_ACK (with IP)
+    Native-->>App: IP assigned callback(ip, netmask)
+    Note over App: Create VPN with assigned IP
+    App->>Native: n2n_android_start(config_with_ip, tun_fd)
+    Note over Native: Normal VPN operation
 ```
 
 ## Integration Example (.NET MAUI)
@@ -307,6 +382,82 @@ public class N2nVpnService : VpnService
         // 3. Start n2n
         var nativeConfig = config.ToNative();
         N2nNative.n2n_android_start(ref nativeConfig, tunFd);
+    }
+}
+```
+
+### Auto IP Mode Example
+
+```csharp
+public class N2nVpnService : VpnService
+{
+    private string _assignedIp;
+    private string _assignedNetmask;
+    private TaskCompletionSource<bool> _ipAssignedTcs;
+
+    // Callback delegate for IP assignment
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    public delegate void IpAssignedCallback(string ip, string netmask, IntPtr userData);
+
+    [DllImport("n2n_android", CallingConvention = CallingConvention.Cdecl)]
+    public static extern int n2n_android_request_ip(ref N2nConfig config);
+
+    [DllImport("n2n_android", CallingConvention = CallingConvention.Cdecl)]
+    public static extern void n2n_android_set_ip_assigned_callback(IpAssignedCallback callback, IntPtr userData);
+
+    public async Task StartVpnWithAutoIp(N2nConfiguration config)
+    {
+        // 1. Set up callbacks
+        N2nNative.n2n_android_set_socket_callback((fd, _) => {
+            Protect(fd);  // Protect socket during IP request
+        }, IntPtr.Zero);
+
+        _ipAssignedTcs = new TaskCompletionSource<bool>();
+        N2nNative.n2n_android_set_ip_assigned_callback((ip, netmask, _) => {
+            _assignedIp = ip;
+            _assignedNetmask = netmask;
+            _ipAssignedTcs.TrySetResult(true);
+        }, IntPtr.Zero);
+
+        // 2. Request IP from supernode (ip_address can be empty)
+        var requestConfig = config.ToNative();
+        requestConfig.ip_mode = N2N_IP_MODE_AUTO;
+        int rc = N2nNative.n2n_android_request_ip(ref requestConfig);
+        if (rc != 0) throw new Exception($"Failed to request IP: {rc}");
+
+        // 3. Wait for IP assignment
+        await _ipAssignedTcs.Task;
+
+        // 4. Create VPN with assigned IP
+        int prefixLength = NetmaskToPrefixLength(_assignedNetmask);
+        var builder = new Builder(this)
+            .SetSession("N2N VPN")
+            .SetMtu(config.Mtu)
+            .AddAddress(_assignedIp, prefixLength)
+            .AddRoute("10.0.0.0", 8)  // Adjust based on your network
+            .SetBlocking(true);
+
+        var vpnInterface = builder.Establish();
+        int tunFd = vpnInterface.DetachFd();
+
+        // 5. Start n2n with the assigned IP
+        var startConfig = config.ToNative();
+        startConfig.ip_address = _assignedIp;
+        startConfig.netmask = _assignedNetmask;
+        startConfig.ip_mode = N2N_IP_MODE_STATIC;  // Now we have the IP
+        N2nNative.n2n_android_start(ref startConfig, tunFd);
+    }
+
+    private int NetmaskToPrefixLength(string netmask)
+    {
+        var parts = netmask.Split('.');
+        int prefix = 0;
+        foreach (var part in parts)
+        {
+            byte b = byte.Parse(part);
+            while (b != 0) { prefix += b & 1; b >>= 1; }
+        }
+        return prefix;
     }
 }
 ```
@@ -370,9 +521,33 @@ Check that:
 
 The socket callback may be called multiple times if the socket is recreated. Always protect new sockets.
 
+### Auto IP not working
+
+Check that:
+- The supernode supports auto IP assignment (configured with IP pool)
+- Socket callback is registered before calling `n2n_android_request_ip()`
+- The socket is being protected (check logs for socket protection messages)
+- Firewall allows UDP traffic to the supernode
+
+### Auto IP timeout
+
+The `n2n_android_request_ip()` function has a 15-second timeout (5 attempts × 3 seconds each). If it times out:
+- Verify supernode is reachable
+- Check that the supernode has available IPs in its pool
+- Ensure no network issues between device and supernode
+
 ## Changelog
 
-### Android Adaptation (2024)
+### v1.1.0 - Auto IP Support (2024)
+
+- Added automatic IP address assignment from supernode
+- New `n2n_android_request_ip()` function for requesting IP before VPN creation
+- New `n2n_android_get_assigned_ip()` function to retrieve assigned IP
+- New IP assigned callback for async notification
+- Added `ip_mode` configuration option (STATIC or AUTO)
+- Updated documentation with auto IP flow and examples
+
+### v1.0.0 - Initial Android Adaptation (2024)
 
 - Initial Android port with VpnService integration
 - Layer 2/Layer 3 bridging for TUN devices
@@ -382,7 +557,7 @@ The socket callback may be called multiple times if the socket is recreated. Alw
 - Periodic gratuitous ARP broadcasts
 - Non-blocking TUN with select() workaround
 - Status, error, and log callbacks
-- Support for all Android architectures
+- Support for all Android architectures (arm64-v8a, armeabi-v7a, x86, x86_64)
 
 ## License
 

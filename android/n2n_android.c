@@ -65,7 +65,14 @@ static struct {
     void *log_callback_data;
     n2n_socket_callback_t socket_callback;
     void *socket_callback_data;
+    n2n_ip_assigned_callback_t ip_assigned_callback;
+    void *ip_assigned_callback_data;
     int last_notified_socket;
+
+    /* Auto IP state */
+    bool ip_request_in_progress;
+    char assigned_ip[N2N_ANDROID_IP_SIZE];
+    char assigned_netmask[N2N_ANDROID_IP_SIZE];
 
     /* Statistics */
     uint64_t tx_packets;
@@ -334,6 +341,7 @@ void n2n_android_config_defaults(n2n_android_config_t *config) {
     config->mtu = 1400;
     config->local_port = 0;  /* Auto */
     config->encryption = N2N_ENCRYPTION_TWOFISH;
+    config->ip_mode = N2N_IP_MODE_STATIC;  /* Default: user-defined IP */
     config->allow_p2p = true;
     config->allow_routing = false;
     config->header_encryption = false;
@@ -361,8 +369,9 @@ int n2n_android_validate_config(const n2n_android_config_t *config,
         return -3;
     }
 
-    if (strlen(config->ip_address) == 0) {
-        if (error_buf) snprintf(error_buf, error_buf_size, "IP address is required");
+    /* IP address is required for static mode, optional for auto mode */
+    if (config->ip_mode == N2N_IP_MODE_STATIC && strlen(config->ip_address) == 0) {
+        if (error_buf) snprintf(error_buf, error_buf_size, "IP address is required for static mode");
         return -4;
     }
 
@@ -545,6 +554,229 @@ int n2n_android_start(const n2n_android_config_t *config, int tun_fd) {
     return 0;
 }
 
+/* External functions for IP request bootstrap */
+extern void send_register_super(n2n_edge_t *eee);
+extern int fetch_and_eventually_process_data(n2n_edge_t *eee, int sock,
+                                              uint8_t *pktbuf, uint16_t *expected, uint16_t *position,
+                                              time_t now);
+
+int n2n_android_request_ip(const n2n_android_config_t *config) {
+    n2n_edge_conf_t ip_conf;
+    n2n_edge_t *ip_edge = NULL;
+    int rc;
+    time_t now;
+    fd_set socket_mask;
+    struct timeval wait_time;
+    uint8_t pktbuf[N2N_PKT_BUF_SIZE];
+    uint16_t expected = 0, position = 0;
+    int max_attempts = 5;
+    int attempt = 0;
+
+    __android_log_print(ANDROID_LOG_INFO, "N2N-native", "n2n_android_request_ip called");
+
+    if (!g_state.initialized) {
+        __android_log_print(ANDROID_LOG_ERROR, "N2N-native", "Library not initialized");
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_state.mutex);
+    if (g_state.thread_running) {
+        pthread_mutex_unlock(&g_state.mutex);
+        __android_log_print(ANDROID_LOG_ERROR, "N2N-native", "Edge already running");
+        return -2;
+    }
+    if (g_state.ip_request_in_progress) {
+        pthread_mutex_unlock(&g_state.mutex);
+        __android_log_print(ANDROID_LOG_ERROR, "N2N-native", "IP request already in progress");
+        return -3;
+    }
+    g_state.ip_request_in_progress = true;
+    pthread_mutex_unlock(&g_state.mutex);
+
+    /* Basic config validation (relaxed - IP can be empty) */
+    if (!config || strlen(config->community) == 0 || strlen(config->supernode) == 0) {
+        __android_log_print(ANDROID_LOG_ERROR, "N2N-native", "Invalid config for IP request");
+        g_state.ip_request_in_progress = false;
+        return -4;
+    }
+
+    __android_log_print(ANDROID_LOG_INFO, "N2N-native",
+        "Requesting IP from supernode: %s, community: %s",
+        config->supernode, config->community);
+
+    /* Initialize edge configuration */
+    edge_init_conf_defaults(&ip_conf);
+
+    /* Copy community name */
+    memset(ip_conf.community_name, 0, sizeof(ip_conf.community_name));
+    strncpy((char*)ip_conf.community_name, config->community,
+            sizeof(ip_conf.community_name) - 1);
+
+    /* Set encryption key */
+    if (strlen(config->secret_key) > 0) {
+        ip_conf.encrypt_key = strdup(config->secret_key);
+    }
+
+    /* Set encryption algorithm */
+    switch (config->encryption) {
+        case N2N_ENCRYPTION_NONE:
+            ip_conf.transop_id = N2N_TRANSFORM_ID_NULL;
+            break;
+        case N2N_ENCRYPTION_AES:
+            ip_conf.transop_id = N2N_TRANSFORM_ID_AES;
+            break;
+        case N2N_ENCRYPTION_CHACHA20:
+            ip_conf.transop_id = N2N_TRANSFORM_ID_CHACHA20;
+            break;
+        case N2N_ENCRYPTION_SPECK:
+            ip_conf.transop_id = N2N_TRANSFORM_ID_SPECK;
+            break;
+        case N2N_ENCRYPTION_TWOFISH:
+        default:
+            ip_conf.transop_id = N2N_TRANSFORM_ID_TWOFISH;
+            break;
+    }
+
+    /* Set IP mode to request from supernode */
+    ip_conf.tuntap_ip_mode = TUNTAP_IP_MODE_SN_ASSIGN;
+
+    /* Set other options */
+    ip_conf.allow_p2p = config->allow_p2p ? 1 : 0;
+    ip_conf.header_encryption = config->header_encryption ? 1 : 0;
+    ip_conf.local_port = config->local_port;
+    ip_conf.register_interval = config->register_interval;
+    ip_conf.register_ttl = config->register_ttl;
+
+    /* Add supernode */
+    rc = edge_conf_add_supernode(&ip_conf, config->supernode);
+    if (rc != 0) {
+        __android_log_print(ANDROID_LOG_ERROR, "N2N-native", "Failed to add supernode");
+        edge_term_conf(&ip_conf);
+        g_state.ip_request_in_progress = false;
+        return -5;
+    }
+
+    /* Add backup supernode if specified */
+    if (strlen(config->supernode2) > 0) {
+        edge_conf_add_supernode(&ip_conf, config->supernode2);
+    }
+
+    /* Verify configuration */
+    rc = edge_verify_conf(&ip_conf);
+    if (rc != 0) {
+        __android_log_print(ANDROID_LOG_ERROR, "N2N-native", "Configuration verification failed");
+        edge_term_conf(&ip_conf);
+        g_state.ip_request_in_progress = false;
+        return -6;
+    }
+
+    /* Initialize edge */
+    ip_edge = edge_init(&ip_conf, &rc);
+    if (!ip_edge) {
+        __android_log_print(ANDROID_LOG_ERROR, "N2N-native", "edge_init failed with rc=%d", rc);
+        edge_term_conf(&ip_conf);
+        g_state.ip_request_in_progress = false;
+        return -7;
+    }
+
+    /* Connect to supernode */
+    ip_edge->last_sup = 0;
+    ip_edge->curr_sn = ip_edge->conf.supernodes;
+    rc = supernode_connect(ip_edge);
+    if (rc != 0) {
+        __android_log_print(ANDROID_LOG_ERROR, "N2N-native", "supernode_connect failed: %d", rc);
+        edge_term(ip_edge);
+        edge_term_conf(&ip_conf);
+        g_state.ip_request_in_progress = false;
+        return -8;
+    }
+
+    /* Notify socket callback for protection */
+    if (ip_edge->sock >= 0 && g_state.socket_callback) {
+        __android_log_print(ANDROID_LOG_INFO, "N2N-native",
+            "IP request: notifying socket %d for protection", ip_edge->sock);
+        g_state.socket_callback(ip_edge->sock, g_state.socket_callback_data);
+    }
+
+    __android_log_print(ANDROID_LOG_INFO, "N2N-native", "Sending REGISTER_SUPER to request IP");
+
+    /* Bootstrap loop to get IP from supernode */
+    while (attempt < max_attempts) {
+        now = time(NULL);
+
+        /* Send REGISTER_SUPER */
+        ip_edge->sn_wait = 1;
+        send_register_super(ip_edge);
+        __android_log_print(ANDROID_LOG_DEBUG, "N2N-native", "Sent REGISTER_SUPER attempt %d", attempt + 1);
+
+        /* Wait for response */
+        time_t attempt_start = now;
+        while (ip_edge->sn_wait && (time(NULL) - attempt_start) < 3) {
+            FD_ZERO(&socket_mask);
+            FD_SET(ip_edge->sock, &socket_mask);
+            wait_time.tv_sec = 1;
+            wait_time.tv_usec = 0;
+
+            if (select(ip_edge->sock + 1, &socket_mask, NULL, NULL, &wait_time) > 0) {
+                if (FD_ISSET(ip_edge->sock, &socket_mask)) {
+                    fetch_and_eventually_process_data(ip_edge, ip_edge->sock,
+                                                       pktbuf, &expected, &position,
+                                                       time(NULL));
+                }
+            }
+        }
+
+        /* Check if IP was assigned */
+        if (!ip_edge->sn_wait) {
+            /* IP assigned! Get it from tuntap_priv_conf */
+            const char *assigned_ip = ip_edge->tuntap_priv_conf.ip_addr;
+            const char *assigned_netmask = ip_edge->tuntap_priv_conf.netmask;
+
+            __android_log_print(ANDROID_LOG_INFO, "N2N-native",
+                "IP assigned by supernode: %s/%s",
+                assigned_ip[0] ? assigned_ip : "(empty)",
+                assigned_netmask[0] ? assigned_netmask : "(empty)");
+
+            if (assigned_ip[0] != '\0') {
+                /* Store assigned IP/netmask */
+                pthread_mutex_lock(&g_state.mutex);
+                strncpy(g_state.assigned_ip, assigned_ip, N2N_ANDROID_IP_SIZE - 1);
+                g_state.assigned_ip[N2N_ANDROID_IP_SIZE - 1] = '\0';
+                strncpy(g_state.assigned_netmask, assigned_netmask, N2N_ANDROID_IP_SIZE - 1);
+                g_state.assigned_netmask[N2N_ANDROID_IP_SIZE - 1] = '\0';
+                pthread_mutex_unlock(&g_state.mutex);
+
+                /* Call IP assigned callback */
+                if (g_state.ip_assigned_callback) {
+                    g_state.ip_assigned_callback(assigned_ip, assigned_netmask,
+                                                  g_state.ip_assigned_callback_data);
+                }
+
+                /* Cleanup and return success */
+                edge_term(ip_edge);
+                ip_conf.encrypt_key = NULL;
+                edge_term_conf(&ip_conf);
+                g_state.ip_request_in_progress = false;
+                return 0;
+            }
+        }
+
+        attempt++;
+        __android_log_print(ANDROID_LOG_WARN, "N2N-native",
+            "IP request attempt %d failed, retrying...", attempt);
+    }
+
+    /* Failed to get IP */
+    __android_log_print(ANDROID_LOG_ERROR, "N2N-native",
+        "Failed to get IP from supernode after %d attempts", max_attempts);
+
+    edge_term(ip_edge);
+    ip_conf.encrypt_key = NULL;
+    edge_term_conf(&ip_conf);
+    g_state.ip_request_in_progress = false;
+    return -9;
+}
+
 int n2n_android_stop(void) {
     if (!g_state.initialized) {
         return 0; /* Not initialized, nothing to stop */
@@ -675,6 +907,38 @@ void n2n_android_set_socket_callback(n2n_socket_callback_t callback, void *user_
     g_state.socket_callback_data = callback ? user_data : NULL;
     g_state.last_notified_socket = -1;
     pthread_mutex_unlock(&g_state.mutex);
+}
+
+void n2n_android_set_ip_assigned_callback(n2n_ip_assigned_callback_t callback, void *user_data) {
+    if (!g_state.initialized) return;
+    pthread_mutex_lock(&g_state.mutex);
+    g_state.ip_assigned_callback = callback;
+    g_state.ip_assigned_callback_data = callback ? user_data : NULL;
+    pthread_mutex_unlock(&g_state.mutex);
+}
+
+int n2n_android_get_assigned_ip(char *ip_buf, size_t ip_buf_size,
+                                 char *netmask_buf, size_t netmask_buf_size) {
+    if (!g_state.initialized || !ip_buf || ip_buf_size == 0) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_state.mutex);
+    if (g_state.assigned_ip[0] == '\0') {
+        pthread_mutex_unlock(&g_state.mutex);
+        return -1; /* No IP assigned yet */
+    }
+
+    strncpy(ip_buf, g_state.assigned_ip, ip_buf_size - 1);
+    ip_buf[ip_buf_size - 1] = '\0';
+
+    if (netmask_buf && netmask_buf_size > 0) {
+        strncpy(netmask_buf, g_state.assigned_netmask, netmask_buf_size - 1);
+        netmask_buf[netmask_buf_size - 1] = '\0';
+    }
+    pthread_mutex_unlock(&g_state.mutex);
+
+    return 0;
 }
 
 void n2n_android_set_log_level(int level) {
