@@ -1312,6 +1312,11 @@ void send_register_super (n2n_edge_t *eee) {
     n2n_REGISTER_SUPER_t reg;
     n2n_sock_str_t sockbuf;
 
+    if(eee->curr_sn == NULL) {
+        traceEvent(TRACE_WARNING, "send_register_super: no current supernode");
+        return;
+    }
+
     memset(&cmn, 0, sizeof(cmn));
     memset(&reg, 0, sizeof(reg));
 
@@ -1366,6 +1371,11 @@ static void send_unregister_super (n2n_edge_t *eee) {
     n2n_common_t cmn;
     n2n_UNREGISTER_SUPER_t unreg;
     n2n_sock_str_t sockbuf;
+
+    if(eee->curr_sn == NULL) {
+        traceEvent(TRACE_DEBUG, "send_unregister_super: no current supernode");
+        return;
+    }
 
     memset(&cmn, 0, sizeof(cmn));
     memset(&unreg, 0, sizeof(unreg));
@@ -1613,11 +1623,26 @@ void update_supernode_reg (n2n_edge_t * eee, time_t now) {
 
     check_join_multicast_group(eee);
 
+    /* Ensure we have a valid supernode before proceeding */
+    if(eee->curr_sn == NULL) {
+        eee->curr_sn = eee->conf.supernodes;
+        if(eee->curr_sn == NULL) {
+            traceEvent(TRACE_ERROR, "update_supernode_reg: no supernodes configured");
+            return;
+        }
+    }
+
     if(0 == eee->sup_attempts) {
         /* Give up on that supernode and try the next one. */
-        sn_selection_criterion_bad(&(eee->curr_sn->selection_criterion));
+        if(eee->curr_sn != NULL) {
+            sn_selection_criterion_bad(&(eee->curr_sn->selection_criterion));
+        }
         sn_selection_sort(&(eee->conf.supernodes));
         eee->curr_sn = eee->conf.supernodes;
+        if(eee->curr_sn == NULL) {
+            traceEvent(TRACE_ERROR, "no supernodes available");
+            return;
+        }
         traceEvent(TRACE_WARNING, "supernode not responding, now trying [%s]", supernode_ip(eee));
         reset_sup_attempts(eee);
         // trigger out-of-schedule DNS resolution
@@ -1692,6 +1717,9 @@ void update_supernode_reg (n2n_edge_t * eee, time_t now) {
 /** Return the IP address of the current supernode in the ring. */
 static const char * supernode_ip (const n2n_edge_t * eee) {
 
+    if(eee->curr_sn == NULL) {
+        return "(no supernode)";
+    }
     return (eee->curr_sn->ip_addr);
 }
 

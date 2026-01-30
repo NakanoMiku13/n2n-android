@@ -35,6 +35,24 @@ extern int tuntap_open_android(tuntap_dev *device,
                                int mtu);
 extern void tuntap_android_clear_ip_mac_table(void);
 
+/* Helper function to validate IPv4 address format */
+static int is_valid_ipv4(const char *ip) {
+    if (!ip || ip[0] == '\0') return 0;
+
+    int octets[4];
+    int count = sscanf(ip, "%d.%d.%d.%d", &octets[0], &octets[1], &octets[2], &octets[3]);
+    if (count != 4) return 0;
+
+    for (int i = 0; i < 4; i++) {
+        if (octets[i] < 0 || octets[i] > 255) return 0;
+    }
+
+    /* Don't accept 0.0.0.0 as valid */
+    if (octets[0] == 0 && octets[1] == 0 && octets[2] == 0 && octets[3] == 0) return 0;
+
+    return 1;
+}
+
 /* ============================================================================
  * Internal State
  * ============================================================================ */
@@ -259,6 +277,12 @@ static void* edge_thread_func(void *arg) {
      */
     g_state.edge->last_sup = 0;
     g_state.edge->curr_sn = g_state.edge->conf.supernodes;
+    if (g_state.edge->curr_sn == NULL) {
+        __android_log_print(ANDROID_LOG_ERROR, "N2N-native", "No supernodes configured");
+        set_error(-8, "No supernodes configured");
+        set_status(N2N_STATUS_ERROR);
+        return NULL;
+    }
     __android_log_print(ANDROID_LOG_INFO, "N2N-native", "Calling supernode_connect to create initial socket");
     rc = supernode_connect(g_state.edge);
     if (rc != 0) {
@@ -469,6 +493,13 @@ int n2n_android_start(const n2n_android_config_t *config, int tun_fd) {
     g_state.conf.local_port = config->local_port;
     g_state.conf.register_interval = config->register_interval;
     g_state.conf.register_ttl = config->register_ttl;
+
+    /* Set IP mode - allows auto IP to work even if called directly */
+    if (config->ip_mode == N2N_IP_MODE_AUTO) {
+        g_state.conf.tuntap_ip_mode = TUNTAP_IP_MODE_SN_ASSIGN;
+    } else {
+        g_state.conf.tuntap_ip_mode = TUNTAP_IP_MODE_STATIC;
+    }
 
     /* Add supernode */
     rc = edge_conf_add_supernode(&g_state.conf, config->supernode);
@@ -696,6 +727,8 @@ int n2n_android_request_ip(const n2n_android_config_t *config) {
         __android_log_print(ANDROID_LOG_INFO, "N2N-native",
             "IP request: notifying socket %d for protection", ip_edge->sock);
         g_state.socket_callback(ip_edge->sock, g_state.socket_callback_data);
+        /* Small delay to ensure VPN protection takes effect before sending traffic */
+        usleep(10000);  /* 10ms */
     }
 
     __android_log_print(ANDROID_LOG_INFO, "N2N-native", "Sending REGISTER_SUPER to request IP");
@@ -737,7 +770,7 @@ int n2n_android_request_ip(const n2n_android_config_t *config) {
                 assigned_ip[0] ? assigned_ip : "(empty)",
                 assigned_netmask[0] ? assigned_netmask : "(empty)");
 
-            if (assigned_ip[0] != '\0') {
+            if (is_valid_ipv4(assigned_ip)) {
                 /* Store assigned IP/netmask */
                 pthread_mutex_lock(&g_state.mutex);
                 strncpy(g_state.assigned_ip, assigned_ip, N2N_ANDROID_IP_SIZE - 1);
@@ -754,8 +787,7 @@ int n2n_android_request_ip(const n2n_android_config_t *config) {
 
                 /* Cleanup and return success */
                 edge_term(ip_edge);
-                ip_conf.encrypt_key = NULL;
-                edge_term_conf(&ip_conf);
+                edge_term_conf(&ip_conf);  /* edge_term_conf frees encrypt_key */
                 g_state.ip_request_in_progress = false;
                 return 0;
             }
@@ -771,8 +803,7 @@ int n2n_android_request_ip(const n2n_android_config_t *config) {
         "Failed to get IP from supernode after %d attempts", max_attempts);
 
     edge_term(ip_edge);
-    ip_conf.encrypt_key = NULL;
-    edge_term_conf(&ip_conf);
+    edge_term_conf(&ip_conf);  /* edge_term_conf frees encrypt_key */
     g_state.ip_request_in_progress = false;
     return -9;
 }
